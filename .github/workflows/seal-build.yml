@@ -1,0 +1,68 @@
+name: seal-build
+
+# Upstream Spring WS 4.0.x builds on Jenkins (Jenkinsfile + ci/test.sh), not GitHub Actions.
+# This workflow mirrors ci/test.sh's baseline stage: JDK 17 (Temurin), the Maven wrapper,
+# profile jakarta-ee-10, all modules compiled and their full surefire suites run.
+# The "convergence" profile (enforcer + duplicate-finder gates) is intentionally not enabled.
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Build and test
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          COMMON="-B -Pjakarta-ee-10 -Dsort \
+            -Ddevelocity.scan.disabled=true -Ddevelocity.cache.local.enabled=false -Ddevelocity.cache.remote.enabled=false \
+            -Dgradle.scan.disabled=true -Dgradle.cache.local.enabled=false -Dgradle.cache.remote.enabled=false"
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./mvnw $COMMON clean install -Dtest="${{ inputs.test-filter }}" -Dsurefire.failIfNoSpecifiedTests=false
+          else
+            ./mvnw $COMMON clean install
+          fi
+
+      - name: Test summary and skipped tests
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, xml.etree.ElementTree as ET
+          tot = fail = err = skip = 0
+          skipped = {}
+          for f in sorted(glob.glob('*/target/surefire-reports/TEST-*.xml')):
+              r = ET.parse(f).getroot()
+              tot += int(r.get('tests', 0)); fail += int(r.get('failures', 0))
+              err += int(r.get('errors', 0)); skip += int(r.get('skipped', 0))
+              for tc in r.iter('testcase'):
+                  s = tc.find('skipped')
+                  if s is not None:
+                      reason = (s.get('message') or (s.text or '').strip() or 'disabled in source (@Disabled, no reason given)').splitlines()[0][:200]
+                      skipped.setdefault(reason, []).append(f"{tc.get('classname')}#{tc.get('name')}")
+          print("=== Skipped tests by reason ===")
+          for reason, tests in skipped.items():
+              print(f"SKIPPED ({len(tests)}) reason: {reason}: {', '.join(tests)}")
+          print("=== Surefire totals across all modules ===")
+          print(f"Tests run: {tot}, Passed: {tot - fail - err - skip}, Failures: {fail}, Errors: {err}, Skipped: {skip}")
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spring-ws-core
+          path: spring-ws-core/target/spring-ws-core-*.jar
+          if-no-files-found: error
